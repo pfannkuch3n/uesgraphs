@@ -1148,7 +1148,11 @@ class Visuals(object):
         minmax = None,
         ylabel = None,
         zero_alpha = 1,
-        cmap = "viridis"
+        cmap = "viridis",
+        colorbar_shrink = 1.0,
+        colorbar_ticks = None,
+        colorbar_ticklabels = None,
+        timestamp_xy = None,
     ):
         """Shows a plot of the network
 
@@ -1237,6 +1241,19 @@ class Visuals(object):
             Common options include 'viridis', 'coolwarm', 'RdYlGn', 'plasma',
             'Blues'. For temperature data, 'coolwarm' or 'RdYlGn' provide
             intuitive red=hot, blue=cold color semantics.
+        colorbar_shrink : float, optional
+            Fraction (0-1] of the gridspec cell's height the colorbar occupies,
+            vertically re-centered; 1.0 (default) keeps the old full-height bar.
+        colorbar_ticks : list, optional
+            Explicit tick positions on the colorbar (data units). Use with
+            ``colorbar_ticklabels`` for a categorical legend (e.g. discrete
+            zones) instead of a continuous numeric scale.
+        colorbar_ticklabels : list, optional
+            Labels for ``colorbar_ticks`` (same length), e.g. ``["ok", "gut", "schlecht"]``.
+        timestamp_xy : tuple, optional
+            ``(x, y)`` data coordinates for the ``timestamp`` text; default
+            ``(0.0, -6.0)`` (the network's own coordinate frame, so it can land on
+            top of a pipe -- override when that happens).
         generic_node_size : str, optional
             Node attribute name. If set, building-node marker AREA is scaled by
             this SCALAR attribute (normalized over building nodes only). Reduce
@@ -1473,11 +1490,21 @@ class Visuals(object):
             cond = None
         if cond is not None:
             ax1 = plt.subplot(gs[1])
-            self._add_color_scale(ax1,minmax,ylabel, label_size=label_size,cmap=cmap)
+            if colorbar_shrink != 1.0:
+                # Vertically re-center a shorter colorbar within its gridspec cell
+                # (default spans the full figure height, which reads as "stretched"
+                # on a wide, short network plot).
+                pos = ax1.get_position()
+                new_height = pos.height * colorbar_shrink
+                new_y0 = pos.y0 + (pos.height - new_height) / 2
+                ax1.set_position([pos.x0, new_y0, pos.width, new_height])
+            self._add_color_scale(ax1,minmax,ylabel, label_size=label_size,cmap=cmap,
+                                  ticks=colorbar_ticks, ticklabels=colorbar_ticklabels)
 
         if timestamp:
-            ax.text(0.0, 
-                -6.0, 
+            ts_x, ts_y = timestamp_xy if timestamp_xy is not None else (0.0, -6.0)
+            ax.text(ts_x,
+                ts_y,
                 timestamp,
                 fontsize=35,
                 # alpha=0.3,
@@ -2139,7 +2166,8 @@ class Visuals(object):
             width=None,
         )
         return ax
-    def _add_color_scale(self, ax1,minmax,ylabel, label_size,cmap = "viridis"):
+    def _add_color_scale(self, ax1,minmax,ylabel, label_size,cmap = "viridis",
+                         ticks=None, ticklabels=None):
         # ax1 = plt.subplot(gs[1])
         norm = Normalize(minmax[0],minmax[1])
         cb1 = mpl.colorbar.ColorbarBase(ax1, cmap=plt.get_cmap(cmap), norm=norm, orientation="vertical")
@@ -2148,6 +2176,10 @@ class Visuals(object):
         font = mpl.font_manager.FontProperties(size=label_size)
         text.set_font_properties(font)
         cb1.ax.tick_params(labelsize=label_size)
+        if ticks is not None:
+            cb1.set_ticks(ticks)
+        if ticklabels is not None:
+            cb1.set_ticklabels(ticklabels)
         
 
     def _paint_edges_extensive_sizes(self, ax,key,minmax,scaling_factor_diameter=25,zero_alpha=1,cmap = "viridis"):
