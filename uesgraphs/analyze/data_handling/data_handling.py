@@ -366,6 +366,15 @@ AIXLIB_MASKS = {
             # open-loop demand model the return is a fixed TReturn, so it is a
             # building/substation quantity, not a network-node value from a pipe.
             "temperature_return": "networkModel.demand{name}.senT_return.T",
+            # Pressure at the substation's OWN ports [Pa] - port_a = supply side
+            # (inlet), port_b = return side (outlet). Their difference is the
+            # differential pressure the station actually has available, which is
+            # what decides whether it can still draw its flow (undersupply).
+            # Deliberately taken from the demand instance, not from the adjacent
+            # pipe ports: both sides then come from ONE object, so the difference
+            # cannot mix two measuring points.
+            "pressure_station_supply": "networkModel.demand{name}.port_a.p",
+            "pressure_station_return": "networkModel.demand{name}.port_b.p",
             # Optional realized-power reconstruction inputs (only pulled when
             # realized=True): realized = m_flow * cp * (T_supply - T_return).
             # No prebuilt realized-Q variable exists in the AixLib demand models.
@@ -401,6 +410,8 @@ AIXLIB_MASKS = {
             # See AIXLIB_MASKS["2.1.0"]["building"] for documentation.
             "heat_power_prescribed": "networkModel.{name}Q_flow_input",
             "temperature_return": "networkModel.demand{name}.senT_return.T",
+            "pressure_station_supply": "networkModel.demand{name}.port_a.p",
+            "pressure_station_return": "networkModel.demand{name}.port_b.p",
             "_realized": {
                 "T_supply": "networkModel.demand{name}.senT_supply.T",
                 "T_return": "networkModel.demand{name}.senT_return.T",
@@ -649,6 +660,9 @@ def build_filter_list_demand(graph, MASK, realized=False, logger=None):
 
     pattern = bldg_mask["heat_power_prescribed"]
     tret_pattern = bldg_mask.get("temperature_return")
+    port_patterns = [bldg_mask[k] for k in
+                     ("pressure_station_supply", "pressure_station_return")
+                     if k in bldg_mask]
     realized_patterns = bldg_mask.get("_realized", {}) if realized else {}
 
     columns = []
@@ -661,6 +675,8 @@ def build_filter_list_demand(graph, MASK, realized=False, logger=None):
         columns.append(pattern.format(name=name))
         if tret_pattern:  # load the substation return-temp sensor too (always)
             columns.append(tret_pattern.format(name=name))
+        for port_pattern in port_patterns:  # station port pressures -> dp_station
+            columns.append(port_pattern.format(name=name))
         for realized_pattern in realized_patterns.values():
             columns.append(realized_pattern.format(name=name))
 
@@ -914,9 +930,12 @@ def assign_demand_power(graph, df, MASK, realized=False, cp=CP_WATER_DEFAULT, lo
 
     pattern = bldg_mask["heat_power_prescribed"]
     tret_pattern = bldg_mask.get("temperature_return")
+    psup_pattern = bldg_mask.get("pressure_station_supply")
+    pret_pattern = bldg_mask.get("pressure_station_return")
     realized_patterns = bldg_mask.get("_realized", {})
     assigned = 0
     tret_assigned = 0
+    dp_assigned = 0
     realized_assigned = 0
 
     for node in graph.nodelist_building:
@@ -943,6 +962,22 @@ def assign_demand_power(graph, df, MASK, realized=False, cp=CP_WATER_DEFAULT, lo
             else:
                 logger.debug(f"Return-temp column not found for '{name}': {tcol}")
 
+        # Substation port pressures + the differential pressure across the
+        # station (supply - return). Mirrors dp_pump on the supply node: the
+        # difference is derived HERE, in the analyze layer, so consumers only
+        # read a finished series.
+        if psup_pattern and pret_pattern:
+            pcol_s = psup_pattern.format(name=name)
+            pcol_r = pret_pattern.format(name=name)
+            if pcol_s in df.columns and pcol_r in df.columns:
+                graph.nodes[node]["pressure_station_supply"] = df[pcol_s]
+                graph.nodes[node]["pressure_station_return"] = df[pcol_r]
+                graph.nodes[node]["dp_station"] = df[pcol_s] - df[pcol_r]
+                dp_assigned += 1
+            else:
+                logger.debug(f"Station pressure columns not found for '{name}': "
+                             f"{pcol_s} / {pcol_r}")
+
         if realized and realized_patterns:
             try:
                 t_supply = df[realized_patterns["T_supply"].format(name=name)]
@@ -956,6 +991,8 @@ def assign_demand_power(graph, df, MASK, realized=False, cp=CP_WATER_DEFAULT, lo
     logger.info(f"Assigned prescribed demand power to {assigned} building nodes")
     if tret_pattern:
         logger.info(f"Assigned return temperature to {tret_assigned} building nodes")
+    if psup_pattern and pret_pattern:
+        logger.info(f"Assigned station pressures + dp_station to {dp_assigned} building nodes")
     if realized:
         logger.info(f"Assigned realized demand power to {realized_assigned} building nodes")
 
