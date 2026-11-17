@@ -13,6 +13,7 @@ import matplotlib.dates as mdates
 import holidays as hol
 import json
 from pathlib import Path
+from importlib.resources import files
 
 
 """
@@ -118,14 +119,14 @@ def import_from_dhwcalc(s_step, daylight_saving, categories,occupancy,
         max_flow=max_flowrate,
     )
 
-    dhw_profile = Path.cwd().parent / "DHWcalc_Files" / dhw_file
+    dhw_profile = files(__package__) / "DHWcalc_Files" / dhw_file
 
     assert dhw_profile.exists(), 'No DHWcalc File for the selected ' \
                                  'parameters: {}'.format(dhw_file)
 
     # Flowrate in Liter per Hour in each Step
     water_LperH = [int(word.strip('\n')) for word in
-                   open(dhw_profile).readlines()]  # L/h each step
+                   dhw_profile.open().readlines()]  # L/h each step
 
     date_range = pd.date_range(start='2019-01-01', end='2020-01-01',
                                freq=str(s_step) + 'S')
@@ -1167,7 +1168,7 @@ def compare_generators(timeseries_df_1, timeseries_df_2,
 
     cats_1 = timeseries_df_1['categories'][0]
     cats_2 = timeseries_df_2['categories'][0]
-    if cats_1 or cats_2 == 1:
+    if cats_1 == 1 or cats_2 == 1:
         print("detailed distribution is designed to compare timeseries with "
               "one drawoff category")
         plot_detailed_distribution = False
