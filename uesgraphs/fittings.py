@@ -46,6 +46,8 @@ if sys.version_info >= (3, 11):
 else:  # pragma: no cover
     import tomli as tomllib
 
+from uesgraphs import fittings_tables
+from uesgraphs.heatnetsim.pipe_specs import _get_edge_dn
 from uesgraphs.utilities import set_up_file_logger
 
 
@@ -83,6 +85,19 @@ KATALOG = {
         "quelle": "Boehmer, Fernwaerme, S.46 (Flachschieber offen); "
                   "Startwert aus estimate_xi",
     },
+    # Absperrventil (Sitzventil) — nicht mit dem Schieber verwechseln: der
+    # Verschlusskoerper faehrt beim Schieber aus dem Strom heraus, beim Ventil
+    # muss die Stroemung auch voll geoeffnet um den Sitz herum. Zwei
+    # Groessenordnungen Unterschied.
+    "absperrventil": {
+        "zeta": 4.00,
+        "quelle": "PLATZHALTER, noch nicht belegt. Groessenordnung "
+                  "Durchgangsventil voll geoeffnet (Horlacher2016, "
+                  "Rohrleitungen 2, S.519-521), Bandbreite 2-6 je Bauform. "
+                  "Traegt in 01_WN rund ein Viertel von Sigma zeta — vor jeder "
+                  "Veroeffentlichung durch einen Herstellerwert ersetzen "
+                  "(fittings_katalog.toml).",
+    },
     # Der Querschnittssprung wird nicht aus dem Katalog gelesen, sondern je
     # Knoten aus dem Flaechenverhaeltnis gerechnet (siehe zeta_querschnitt).
     # Der Eintrag steht hier nur, damit die Quelle dokumentiert ist.
@@ -109,11 +124,11 @@ MANUAL_DATEINAME = "fittings_manual.json"
 
 _GUELTIGE_QUELLEN = ("auto", "plan", "geschaetzt", "default")
 
-#: Formteiltypen, die an der **Kante** erfasst werden können. Der Schieber steht
-#: bewusst in beiden Listen: er sitzt mal an einem Knoten (Hausanschluss,
-#: Abzweig), mal mitten im Rohr — dort ist er **additiv** zu dem, was aus den
-#: Knoten kommt.
-KANTEN_TYPEN = ("kompensator", "schieber")
+#: Formteiltypen, die an der **Kante** erfasst werden können. Schieber, Ventil
+#: und Bogen stehen bewusst in beiden Listen: sie sitzen mal an einem Knoten
+#: (Hausanschluss, Abzweig, Trassenknick), mal mitten im Rohr — dort sind sie
+#: **additiv** zu dem, was aus den Knoten kommt.
+KANTEN_TYPEN = ("kompensator", "schieber", "absperrventil", "bogen")
 
 #: Formteiltypen, die es **nur** an der Kante gibt. Nur diese werden aus einer
 #: Knoten-Erfassung herausgefiltert; ein am Knoten erfasster Schieber muss
@@ -122,6 +137,11 @@ NUR_KANTEN_TYPEN = ("kompensator",)
 
 #: Freies ζ, das direkt auf das Rohr addiert wird (keine Stückzahl).
 FREIES_ZETA_FELD = "sonstiges_zeta"
+
+#: Freitext je Knoten bzw. Kante. Steht in derselben Erfassung wie die
+#: Stückzahlen, ist aber **keine** — beide Übernahmefunktionen reichen ihn nur
+#: als Attribut an den Graphen weiter und rechnen nichts damit.
+KOMMENTAR_FELD = "kommentar"
 
 #: Optionale Abschnitte der Erfassungsdatei. Sie werden nur gelesen und
 #: geschrieben, wenn sie vorhanden sind — bestehende Dateien ohne sie bleiben
@@ -152,7 +172,23 @@ def lade_katalog(pfad=None, logger=None):
     -------
     dict
         ``{typ: {"zeta": float, "quelle": str}}`` — Kopie, das Modul-Original
-        bleibt unverändert.
+        bleibt unverändert. Einträge mit ``tabelle`` tragen zusätzlich den
+        aufgelösten Tabellen-Block.
+
+    Notes
+    -----
+    Statt eines festen ``zeta`` darf ein Abschnitt einen ``tabelle``-Block
+    tragen; ζ wird dann je Kante nachgeschlagen (:mod:`uesgraphs.fittings_tables`)::
+
+        [absperrventil]
+        quelle = "Recknagel, digitalisiert"
+        [absperrventil.tabelle]
+        art   = "zeta_dn"
+        datei = "../../01_data/einbauten/Absperrventile/zeta_absperrventile.csv"
+
+    ``datei`` wird **relativ zur TOML-Datei** aufgelöst. So bleiben die
+    digitalisierten CSVs dort liegen, wo sie erhoben wurden, statt ins Paket
+    kopiert zu werden.
     """
     katalog = {typ: dict(werte) for typ, werte in KATALOG.items()}
 
@@ -168,6 +204,8 @@ def lade_katalog(pfad=None, logger=None):
     with open(pfad, "rb") as f:
         daten = tomllib.load(f)
 
+    basis = pfad.parent
+    n_tabellen = 0
     for typ, werte in daten.items():
         if not isinstance(werte, dict):
             continue
@@ -176,17 +214,92 @@ def lade_katalog(pfad=None, logger=None):
             eintrag["zeta"] = float(werte["zeta"])
         if "quelle" in werte:
             eintrag["quelle"] = str(werte["quelle"])
+        if isinstance(werte.get("tabelle"), dict):
+            tabelle = dict(werte["tabelle"])
+            if not tabelle.get("datei"):
+                raise ValueError(
+                    f"[{typ}.tabelle] in {pfad} hat kein 'datei'."
+                )
+            # Relativ zur TOML auflösen, damit der Katalog verschiebbar bleibt.
+            tabelle["datei"] = str((basis / str(tabelle["datei"])).resolve())
+            eintrag["tabelle"] = tabelle
+            n_tabellen += 1
 
     if logger is not None:
-        logger.info("Formteil-Katalog aus %s gelesen (%d Typen).", pfad, len(daten))
+        logger.info(
+            "Formteil-Katalog aus %s gelesen (%d Typen, davon %d über Tabelle).",
+            pfad, len(daten), n_tabellen,
+        )
     return katalog
 
 
-def _zeta(katalog, typ):
-    """ζ eines Formteiltyps aus dem Katalog, 0.0 wenn unbekannt."""
+def hat_zeta(katalog, typ):
+    """Ob der Katalog für *typ* einen ζ liefern kann — Skalar **oder** Tabelle.
+
+    Ersetzt die frühere Prüfung ``zeta is None``: ein Eintrag, dessen ζ aus einer
+    Tabelle kommt, hat kein festes ``zeta`` und wäre sonst als unbekannter Typ
+    verworfen worden.
+    """
     eintrag = katalog.get(typ) or {}
+    if eintrag.get("zeta") is not None:
+        return True
+    return isinstance(eintrag.get("tabelle"), dict)
+
+
+def _zeta(katalog, typ, dn=None, bericht=None, logger=None):
+    """ζ eines Formteiltyps, 0.0 wenn unbekannt.
+
+    Kommt der Wert aus einer Tabelle, wird er über *dn* nachgeschlagen. Fehlt die
+    Nennweite (oder liefert die Tabelle nichts), greift der eingebaute Skalar des
+    Typs — und nur wenn auch der fehlt, wird es 0.0. Dieser Fall wird in *bericht*
+    gezählt, damit der Aufrufer ihn melden kann: ein stilles ζ = 0 ist genau das,
+    was hier nicht passieren soll.
+
+    Parameters
+    ----------
+    katalog : dict
+    typ : str
+    dn : int, str oder None
+        Nennweite der Kante, auf die sich der Beiwert bezieht.
+    bericht : dict, optional
+        Wird in-place hochgezählt: ``ohne_dn`` (Tabelle gefragt, keine DN da)
+        und ``ohne_wert`` (weder Tabelle noch Skalar).
+    """
+    eintrag = katalog.get(typ) or {}
+    tabelle = eintrag.get("tabelle")
+
+    if isinstance(tabelle, dict):
+        wert = fittings_tables.zeta_aus_tabelle(tabelle, dn=dn, logger=logger)
+        if wert is not None:
+            return float(wert)
+        if bericht is not None:
+            bericht.setdefault("ohne_dn", {})
+            bericht["ohne_dn"][typ] = bericht["ohne_dn"].get(typ, 0) + 1
+
     wert = eintrag.get("zeta")
-    return 0.0 if wert is None else float(wert)
+    if wert is not None:
+        return float(wert)
+
+    if isinstance(tabelle, dict) and bericht is not None:
+        bericht.setdefault("ohne_wert", {})
+        bericht["ohne_wert"][typ] = bericht["ohne_wert"].get(typ, 0) + 1
+    return 0.0
+
+
+def _melde_bericht(bericht, logger):
+    """Meldet die in :func:`_zeta` gesammelten Rückfälle gesammelt."""
+    if not bericht or logger is None:
+        return
+    for typ, anzahl in sorted((bericht.get("ohne_dn") or {}).items()):
+        logger.warning(
+            "%s: %d mal keine Nennweite an der Kante — ζ aus dem Skalar des "
+            "Katalogs statt aus der Tabelle.", typ, anzahl,
+        )
+    for typ, anzahl in sorted((bericht.get("ohne_wert") or {}).items()):
+        logger.warning(
+            "%s: %d mal weder Tabellenwert noch Skalar — ζ = 0 gesetzt. Das "
+            "Formteil wirkt damit nicht; Katalog prüfen.", typ, anzahl,
+        )
 
 
 # -- Händisch erfasste Einbauteile -------------------------------------------
@@ -399,6 +512,41 @@ def _kanten_daten(graph, u, v):
     return graph.edges[u, v]
 
 
+def _verhaeltnis(d_a, d_b):
+    """Durchmesserverhältnis ``d_klein/d_gross`` zweier Kanten, ``None`` wenn
+    kein Sprung vorliegt oder ein Durchmesser fehlt."""
+    if not d_a or not d_b or abs(d_a - d_b) <= 1e-9:
+        return None
+    klein, gross = sorted((d_a, d_b))
+    return klein / gross
+
+
+def _kante_dn(edge_data):
+    """Nennweite einer Kante für den Tabellen-Lookup, in mm.
+
+    Erst das nominale ``DN``-Attribut (über ``pipe_specs._get_edge_dn``, also mit
+    derselben Normalisierung wie dort). Trägt die Kante keines, wird der
+    Innendurchmesser in mm genommen — die DN-Achse der Einbauten-Tabellen ist
+    eine Größenachse, und zwischen zwei Stützstellen interpoliert zu werden ist
+    deutlich näher an der Wahrheit als auf einen Platzhalter-Skalar
+    zurückzufallen. Der Unterschied ist klein (ein DN50-Rohr hat innen 54,5 mm →
+    3,81 statt 3,70 beim Absperrventil), aber es ist ein Unterschied: wer die
+    Zahlen später prüft, soll wissen, welche Größe im Lookup stand.
+
+    Returns
+    -------
+    tuple
+        ``(dn, quelle)`` mit *quelle* ``"DN"``, ``"diameter"`` oder ``None``.
+    """
+    dn = _get_edge_dn(edge_data, "DN")
+    if dn is not None:
+        return dn, "DN"
+    d_i = _kante_durchmesser(edge_data)
+    if d_i is not None and d_i > 0:
+        return int(round(d_i * 1000.0)), "diameter"
+    return None, None
+
+
 def _knoten_struktur(graph, node, winkel_schwelle_deg):
     """Formteile, Kantenrollen und Ablenkwinkel eines Knotens.
 
@@ -411,14 +559,30 @@ def _knoten_struktur(graph, node, winkel_schwelle_deg):
         ``winkel``     — Ablenkwinkel in Grad (nur Grad 2), sonst ``None``
         ``zeta_extra`` — ``{typ: zeta}`` für Beiwerte, die nicht aus dem
                          Katalog kommen (Querschnittssprung)
+        ``dn``         — maßgebliche Nennweite des Knotens: die **kleinste** der
+                         anliegenden Kanten, ``None`` wenn keine eine trägt.
+                         Damit schlagen DN-abhängige Katalogeinträge nach.
+        ``verhaeltnis_min`` — kleinstes Durchmesserverhältnis (d_klein/d_gross)
+                         über alle Nachbarpaare mit unterschiedlichem
+                         Durchmesser, ``None`` wenn keiner vorhanden ist.
     """
     nachbarn = list(graph.neighbors(node))
     grad = len(nachbarn)
     nd = graph.nodes[node]
-    struktur = {"formteile": {}, "rollen": {}, "winkel": None, "zeta_extra": {}}
+    struktur = {"formteile": {}, "rollen": {}, "winkel": None, "zeta_extra": {},
+                "dn": None, "verhaeltnis_min": None}
 
     if grad == 0:
         return struktur
+
+    # ζ bezieht sich auf eine Geschwindigkeit, und die Konvention des Katalogs
+    # ist "bei Querschnittssprüngen der kleinere Querschnitt". Am Knoten wird
+    # daher die kleinste anliegende Nennweite maßgeblich — dieselbe Regel, egal
+    # ob ein oder fünf Rohre anliegen.
+    gefunden = [_kante_dn(_kanten_daten(graph, node, n)) for n in nachbarn]
+    dns = [d for d, _ in gefunden if d is not None]
+    struktur["dn"] = min(dns) if dns else None
+    struktur["dn_quelle"] = next((q for _, q in gefunden if q is not None), None)
 
     if grad == 1:
         # Grad 1 am Gebäude ist ein Hausanschluss — Absperrung als Annahme.
@@ -444,16 +608,19 @@ def _knoten_struktur(graph, node, winkel_schwelle_deg):
         # Ein DN-Wechsel mitten im Strang ist ein Reduzierstück.
         d_a = _kante_durchmesser(_kanten_daten(graph, node, a))
         d_b = _kante_durchmesser(_kanten_daten(graph, node, b))
-        if d_a and d_b and abs(d_a - d_b) > 1e-9:
+        verhaeltnis = _verhaeltnis(d_a, d_b)
+        if verhaeltnis is not None:
             struktur["formteile"]["querschnittssprung"] = 1
             struktur["zeta_extra"]["querschnittssprung"] = zeta_querschnitt(d_a, d_b)
             struktur["rollen"].setdefault(a, "querschnittssprung")
             struktur["rollen"].setdefault(b, "querschnittssprung")
+            struktur["verhaeltnis_min"] = verhaeltnis
         return struktur
 
     # Grad >= 3: T-Stück. Durchgang ist das kollinearste Kantenpaar, alles
-    # Übrige ist Abzweig. Ein DN-Wechsel ist hier im T-Beiwert enthalten und
-    # wird nicht zusätzlich gezählt.
+    # Übrige ist Abzweig. Ein DN-Wechsel geht hier nicht in den T-Beiwert ein
+    # (der bleibt Katalogwert) — erfasst wird nur das Durchmesserverhältnis
+    # selbst, als reine Zusatzinformation je Nachbarpaar.
     durchgang = _kollinearstes_paar(pos, nachbarn, positionen)
     if durchgang is None:
         durchgang = (nachbarn[0], nachbarn[1])
@@ -462,6 +629,17 @@ def _knoten_struktur(graph, node, winkel_schwelle_deg):
         struktur["rollen"][n] = "t_durchgang" if n in durchgang else "t_abzweig"
     struktur["formteile"]["t_durchgang"] = 1
     struktur["formteile"]["t_abzweig"] = grad - 2
+
+    verhaeltnisse = []
+    for i, a in enumerate(nachbarn):
+        for b in nachbarn[i + 1:]:
+            d_a = _kante_durchmesser(_kanten_daten(graph, node, a))
+            d_b = _kante_durchmesser(_kanten_daten(graph, node, b))
+            verhaeltnis = _verhaeltnis(d_a, d_b)
+            if verhaeltnis is not None:
+                verhaeltnisse.append(verhaeltnis)
+    if verhaeltnisse:
+        struktur["verhaeltnis_min"] = min(verhaeltnisse)
     return struktur
 
 
@@ -507,8 +685,10 @@ def derive_from_geometry(
     Parameters
     ----------
     graph : uesgraphs.UESGraph
-        Wird in-place ergänzt: ``formteile``, ``formteile_quelle`` und bei
-        Grad-2-Knoten ``bogen_winkel_deg``.
+        Wird in-place ergänzt: ``formteile``, ``formteile_quelle``, bei
+        Grad-2-Knoten ``bogen_winkel_deg`` und, wenn ein Nachbarpaar im
+        Durchmesser abweicht (Grad 2 oder Grad ≥ 3), ``querschnitt_verhaeltnis``
+        (d_klein/d_gross, kleinster Wert über alle betroffenen Paare).
     winkel_schwelle_deg : float
         Schwelle "echter Bogen vs. Vermessungspunkt".
     overwrite : bool
@@ -541,6 +721,8 @@ def derive_from_geometry(
         nd["formteile_quelle"] = "auto"
         if struktur["winkel"] is not None:
             nd["bogen_winkel_deg"] = float(struktur["winkel"])
+        if struktur["verhaeltnis_min"] is not None:
+            nd["querschnitt_verhaeltnis"] = float(struktur["verhaeltnis_min"])
         zaehlungen[node] = dict(struktur["formteile"])
         n_gesetzt += 1
 
@@ -591,7 +773,7 @@ def _verteile_kleinste_quadrate(nachbarn, paar_verluste):
     return {n: float(x[index[n]]) for n in nachbarn}, float(rest)
 
 
-def _paar_verluste(struktur, katalog):
+def _paar_verluste(struktur, katalog, bericht=None, logger=None):
     """ζ je Weg durch den Knoten, ``{(nachbar_i, nachbar_j): zeta}``.
 
     Zwei Anteile, die sich addieren:
@@ -611,12 +793,15 @@ def _paar_verluste(struktur, katalog):
     nachbarn = list(rollen)
     extra = struktur["zeta_extra"]
     formteile = struktur["formteile"]
+    dn = struktur.get("dn")
 
     zusatz = 0.0
     for typ, anzahl in formteile.items():
         if typ in ("t_durchgang", "t_abzweig"):
             continue
-        zusatz += anzahl * extra.get(typ, _zeta(katalog, typ))
+        zusatz += anzahl * extra.get(
+            typ, _zeta(katalog, typ, dn=dn, bericht=bericht, logger=logger)
+        )
     hat_t = bool(formteile.get("t_durchgang") or formteile.get("t_abzweig"))
 
     verluste = {}
@@ -625,10 +810,12 @@ def _paar_verluste(struktur, katalog):
             t_anteil = 0.0
             if hat_t:
                 if rollen[a] == "t_durchgang" and rollen[b] == "t_durchgang":
-                    t_anteil = _zeta(katalog, "t_durchgang")
+                    t_anteil = _zeta(katalog, "t_durchgang", dn=dn,
+                                     bericht=bericht, logger=logger)
                 elif "t_durchgang" in (rollen[a], rollen[b]) or \
                      "t_abzweig" in (rollen[a], rollen[b]):
-                    t_anteil = _zeta(katalog, "t_abzweig")
+                    t_anteil = _zeta(katalog, "t_abzweig", dn=dn,
+                                     bericht=bericht, logger=logger)
             verluste[(a, b)] = t_anteil + zusatz
     return verluste
 
@@ -664,6 +851,7 @@ def node_zeta_to_edges(graph, katalog=None,
 
     anteile = {}   # frozenset({u, v}) -> [summe, herkunft]
     rest_gesamt, n_geklemmt = 0.0, 0
+    bericht = {}
 
     for node in graph.nodes():
         struktur = _knoten_struktur(graph, node, winkel_schwelle_deg)
@@ -694,12 +882,17 @@ def node_zeta_to_edges(graph, katalog=None,
             teiler = float(len(nachbarn))
             geloest = {n: 0.0 for n in nachbarn}
             for typ, anzahl in struktur["formteile"].items():
-                zeta_typ = anzahl * extra.get(typ, _zeta(katalog, typ))
+                zeta_typ = anzahl * extra.get(
+                    typ,
+                    _zeta(katalog, typ, dn=struktur.get("dn"),
+                          bericht=bericht, logger=logger),
+                )
                 for n in nachbarn:
                     geloest[n] += zeta_typ / teiler
                     herkunft[n].append((typ, anzahl, zeta_typ / teiler))
         elif len(nachbarn) == 3:
-            verluste = _paar_verluste(struktur, katalog)
+            verluste = _paar_verluste(struktur, katalog,
+                                      bericht=bericht, logger=logger)
             a, b, c = nachbarn
             geloest = dict(zip(
                 (a, b, c),
@@ -712,7 +905,8 @@ def node_zeta_to_edges(graph, katalog=None,
             for n in nachbarn:
                 herkunft[n].append((rollen[n], 1, geloest[n]))
         else:
-            verluste = _paar_verluste(struktur, katalog)
+            verluste = _paar_verluste(struktur, katalog,
+                                      bericht=bericht, logger=logger)
             geloest, rest = _verteile_kleinste_quadrate(nachbarn, verluste)
             rest_gesamt += rest
             for n in nachbarn:
@@ -750,6 +944,7 @@ def node_zeta_to_edges(graph, katalog=None,
             "Kleinste Quadrate an Knoten ab Grad 4: Restfehler %.4f gesamt.",
             rest_gesamt,
         )
+    _melde_bericht(bericht, logger)
 
     ergebnis = {}
     for u, v in graph.edges():
@@ -797,7 +992,7 @@ def uebernimm_manuelle_knoten(graph, manual, logger=None):
             continue
         zaehlungen = {}
         for typ, wert in eintrag.items():
-            if typ == "quelle" or typ in NUR_KANTEN_TYPEN:
+            if typ in ("quelle", KOMMENTAR_FELD) or typ in NUR_KANTEN_TYPEN:
                 continue
             try:
                 anzahl = int(wert)
@@ -807,6 +1002,11 @@ def uebernimm_manuelle_knoten(graph, manual, logger=None):
                 zaehlungen[typ] = anzahl
         graph.nodes[node]["formteile"] = zaehlungen
         graph.nodes[node]["formteile_quelle"] = str(eintrag.get("quelle") or "plan")
+        kommentar = str(eintrag.get(KOMMENTAR_FELD) or "").strip()
+        if kommentar:
+            graph.nodes[node][KOMMENTAR_FELD] = kommentar
+        else:
+            graph.nodes[node].pop(KOMMENTAR_FELD, None)
         n_ok += 1
     if unbekannt and logger is not None:
         logger.warning(
@@ -841,6 +1041,7 @@ def uebernimm_manuelle_kanten(graph, manual, katalog, logger=None):
         return 0
     index = _knoten_index(graph)
     n_ok, unbekannt, unbekannte_typen = 0, [], set()
+    bericht = {}
     for schluessel, eintrag in eintraege.items():
         teile = str(schluessel).split("->")
         u = index.get(teile[0].strip()) if len(teile) == 2 else None
@@ -850,7 +1051,7 @@ def uebernimm_manuelle_kanten(graph, manual, katalog, logger=None):
             continue
         zusatz, herkunft = 0.0, []
         for typ, wert in eintrag.items():
-            if typ == "quelle":
+            if typ in ("quelle", KOMMENTAR_FELD):
                 continue
             if typ == FREIES_ZETA_FELD:
                 try:
@@ -862,10 +1063,11 @@ def uebernimm_manuelle_kanten(graph, manual, katalog, logger=None):
                     herkunft.append({"typ": "sonstiges", "knoten": None,
                                      "anzahl": 1, "zeta": round(z, 9)})
                 continue
-            # Nur Typen mit festem ζ aus dem Katalog. Ein Querschnittssprung
-            # (ζ = None, wird je Knoten gerechnet) oder ein Tippfehler soll
-            # auffallen statt still einen Eintrag mit ζ = 0 zu erzeugen.
-            if (katalog.get(typ) or {}).get("zeta") is None:
+            # Nur Typen, für die der Katalog ζ liefern kann — als Skalar oder
+            # über eine Tabelle. Ein Querschnittssprung (wird je Knoten
+            # gerechnet) oder ein Tippfehler soll auffallen statt still einen
+            # Eintrag mit ζ = 0 zu erzeugen.
+            if not hat_zeta(katalog, typ):
                 unbekannte_typen.add(str(typ))
                 continue
             try:
@@ -874,7 +1076,8 @@ def uebernimm_manuelle_kanten(graph, manual, katalog, logger=None):
                 continue
             if anzahl <= 0:
                 continue
-            z = _zeta(katalog, typ)
+            z = _zeta(katalog, typ, dn=_kante_dn(graph.edges[u, v])[0],
+                      bericht=bericht, logger=logger)
             zusatz += anzahl * z
             herkunft.append({"typ": typ, "knoten": None,
                              "anzahl": anzahl, "zeta": round(z, 9)})
@@ -882,7 +1085,16 @@ def uebernimm_manuelle_kanten(graph, manual, katalog, logger=None):
         basis = data.get("sum_zetas")
         data["sum_zetas"] = float(basis or 0.0) + zusatz
         data["zeta_herkunft"] = list(data.get("zeta_herkunft") or []) + herkunft
-        data["zeta_quelle"] = str(eintrag.get("quelle") or "plan")
+        # Nur wenn wirklich ein Teil dazukam. Ein Eintrag, der bloss einen
+        # Kommentar traegt, darf die abgeleitete Herkunft nicht als "erfasst"
+        # ausgeben.
+        if herkunft:
+            data["zeta_quelle"] = str(eintrag.get("quelle") or "plan")
+        kommentar = str(eintrag.get(KOMMENTAR_FELD) or "").strip()
+        if kommentar:
+            data[KOMMENTAR_FELD] = kommentar
+        else:
+            data.pop(KOMMENTAR_FELD, None)
         n_ok += 1
     if unbekannt and logger is not None:
         logger.warning(
@@ -891,9 +1103,10 @@ def uebernimm_manuelle_kanten(graph, manual, katalog, logger=None):
         )
     if unbekannte_typen and logger is not None:
         logger.warning(
-            "An Kanten erfasste Formteiltypen ohne festes ζ im Katalog "
-            "ignoriert: %s.", ", ".join(sorted(unbekannte_typen)),
+            "An Kanten erfasste Formteiltypen, für die der Katalog kein ζ "
+            "liefert, ignoriert: %s.", ", ".join(sorted(unbekannte_typen)),
         )
+    _melde_bericht(bericht, logger)
     return n_ok
 
 
@@ -1000,6 +1213,15 @@ def apply_fittings(
         graph, winkel_schwelle_deg=winkel_schwelle_deg,
         overwrite=overwrite, logger=logger,
     )
+    if overwrite:
+        # Vollständige Neubewertung: ein Kommentar, der aus der Erfassung
+        # entfernt wurde, muss auch vom Graphen verschwinden. Die Übernahme
+        # unten sieht nur noch erfasste Elemente und käme an ihn nicht mehr ran.
+        for node in graph.nodes():
+            graph.nodes[node].pop(KOMMENTAR_FELD, None)
+        for u, v in graph.edges():
+            graph.edges[u, v].pop(KOMMENTAR_FELD, None)
+
     n_manuell_knoten = uebernimm_manuelle_knoten(graph, manual, logger=logger)
     kanten = node_zeta_to_edges(
         graph, katalog=katalog,

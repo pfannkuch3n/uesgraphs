@@ -1,0 +1,32 @@
+# Einzelwiderstände (ζ) je Formteil.
+#
+# Diese Datei überschreibt die eingebauten Startwerte aus
+# ``uesgraphs/fittings.py`` (:data:`KATALOG`). Je Formteil ein Abschnitt mit
+# ``zeta`` und einer ``quelle`` — ein Wert ohne Quelle ist eine Schätzung und
+# soll auch so dastehen.
+#
+# Die Werte gelten je Strang (nicht je Graben) und beziehen sich auf die
+# Geschwindigkeit im Rohr, bei Querschnittssprüngen auf den kleineren
+# Querschnitt.
+
+[bogen]
+zeta = 0.08
+quelle = "Horlacher2016, Rohrleitungen 2, S.519-521 (90°-Bogen, großer Krümmungsradius); Startwert aus estimate_xi"
+
+[t_durchgang]
+zeta = 0.30
+quelle = "Horlacher2016, Rohrleitungen 2, S.519-521 (Trennung, Durchgang); die alte Sammelkonstante 0,25 kannte den Unterschied zum Abzweig nicht"
+
+[t_abzweig]
+zeta = 1.00
+quelle = "Horlacher2016, Rohrleitungen 2, S.519-521 (Trennung, Abzweig 90°); richtungs- und stromverhältnisabhängig, hier erste Stufe mit festem Wert"
+
+[schieber]
+zeta = 0.05
+quelle = "Böhmer, Fernwärme, S.46 (Flachschieber, voll geöffnet); Startwert aus estimate_xi"
+
+# Der Querschnittssprung hat keinen festen Beiwert — er wird je Knoten aus dem
+# Flächenverhältnis gerechnet (``fittings.zeta_querschnitt``). Der Abschnitt
+# steht nur da, damit die Quelle dokumentiert ist; ``zeta`` wird ignoriert.
+[querschnittssprung]
+quelle = "Borda-Carnot (Erweiterung) bzw. Idelchik (scharfkantige Verengung), gemittelt über Vor- und Rücklaufrichtung"

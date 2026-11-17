@@ -29,6 +29,25 @@ MDOT_MIN_KG_S = 1e-4
 logger = logging.getLogger(__name__)
 
 
+def _zeta_fallback_wert(zeta_fallback, length):
+    """Löst ``zeta_fallback`` für eine Kante auf. Siehe build_hydraulic_net.
+
+    Ein unbekannter Wert wird nicht stillschweigend als 0 behandelt — genau
+    dieses stille Verhalten soll der Parameter ja abschaffen.
+    """
+    if zeta_fallback is None:
+        return 0.0
+    if zeta_fallback == "estimate_xi":
+        return SystemModelHeating.estimate_xi(length)
+    try:
+        return float(zeta_fallback)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"zeta_fallback={zeta_fallback!r} ist weder 'estimate_xi', None "
+            f"noch eine Zahl."
+        ) from None
+
+
 def build_hydraulic_net(
     uesgraph,
     p_flow_bar=2.3,
@@ -39,6 +58,7 @@ def build_hydraulic_net(
     d_factor=1.0,
     zeta_factor=1.0,
     default_k_mm=0.075,
+    zeta_fallback="estimate_xi",
 ):
     """Builds a hydraulics-only pandapipes net from a uesgraph.
 
@@ -58,6 +78,22 @@ def build_hydraulic_net(
         Global multipliers on roughness, inner diameter and loss coefficient.
     default_k_mm : float
         Roughness fallback for edges without a ``roughness`` attribute.
+    zeta_fallback : {"estimate_xi", None} or float, default "estimate_xi"
+        What to use for edges that carry no ``sum_zetas``, i.e. whose fittings
+        have never been counted.
+
+        * ``"estimate_xi"`` — the old length heuristic (4 bends per 25 m,
+          2 tees, 2 gate valves). Kept as the default so existing studies keep
+          producing the same numbers.
+        * ``None`` or ``0`` — no local losses. Honest when the fittings *have*
+          been counted elsewhere: an edge without counted fittings then really
+          has none, instead of silently receiving an invented number.
+        * a float — that constant for every uncounted edge.
+
+        Whenever the fallback is actually used, a warning names how many edges
+        it hit. The point of the parameter is that this decision stops being
+        invisible: a graph without :mod:`uesgraphs.fittings` used to get
+        heuristic zetas without saying so.
 
     Returns
     -------
@@ -106,16 +142,20 @@ def build_hydraulic_net(
     )
 
     pipe_rows = []
+    n_fallback = 0
     for u, v, ed in uesgraph.edges(data=True):
         d_in, _ = SystemModelHeating.find_pipe_parameter(ed["diameter"] * 1000)
         d_in *= d_factor
         length = ed["length"]
         k_mm = ed.get("roughness", default_k_mm) * k_factor
         # Σζ aus gezählten Formteilen bevorzugen (uesgraphs.fittings schreibt
-        # ``sum_zetas`` je Strang auf die Kante). Fällt zurück auf die alte
-        # Längenheuristik, wenn der Graph noch keine Formteile kennt — analog
-        # zur roughness-Zeile darüber.
-        zeta = ed.get("sum_zetas", SystemModelHeating.estimate_xi(length)) * zeta_factor
+        # ``sum_zetas`` je Strang auf die Kante). Nur wenn die Kante keine
+        # kennt, greift zeta_fallback — und das wird unten gemeldet.
+        if "sum_zetas" in ed:
+            zeta = float(ed["sum_zetas"]) * zeta_factor
+        else:
+            zeta = _zeta_fallback_wert(zeta_fallback, length) * zeta_factor
+            n_fallback += 1
         pair = {"u": u, "v": v, "length_m": length, "d_in_m": d_in}
         for idx, side in enumerate(("supply", "return")):
             pid = pp.create_pipe_from_parameters(
@@ -132,6 +172,14 @@ def build_hydraulic_net(
             pair[f"pipe_{side}"] = pid
         pipe_rows.append(pair)
 
+    if n_fallback:
+        logger.warning(
+            "%d von %d Kanten haben kein gezaehltes sum_zetas — zeta kommt "
+            "dort aus zeta_fallback=%r. Wer die Formteile gezaehlt hat, "
+            "sollte hier 0 sehen.",
+            n_fallback, uesgraph.number_of_edges(), zeta_fallback,
+        )
+
     consumers = {}
     for node, bname in building_nodes.items():
         js, jr = junctions[node]
@@ -145,6 +193,104 @@ def build_hydraulic_net(
         }
 
     return net, consumers, pd.DataFrame(pipe_rows)
+
+
+def solve_step(
+    net,
+    consumers,
+    mdot_by_station,
+    p_flow_bar,
+    plift_bar,
+    pump_idx=0,
+    friction_model="nikuradse",
+    mdot_min_kg_s=MDOT_MIN_KG_S,
+):
+    """Solves the hydraulic net for exactly ONE step (single mdot vector, single
+    supply pressure), for use inside an external step loop (e.g. an FMU
+    co-simulation).
+
+    This is the extracted loop body of :func:`run_hydraulics_timeseries`, plus
+    a per-call update of the circulation pump's pressure — that update does
+    not exist in the batch function, which only sets the pump once at
+    :func:`build_hydraulic_net` time.
+
+    Parameters
+    ----------
+    net, consumers
+        Output of :func:`build_hydraulic_net` (or ``pp.from_json`` of the same).
+    mdot_by_station : dict[str, float]
+        Mass flow in kg/s per building name (keys of ``consumers``). Must
+        cover EXACTLY the same station names as ``consumers`` — unlike
+        :func:`run_hydraulics_timeseries`, this does not silently default
+        missing/unknown stations, since a single mis-mapped step is exactly
+        the kind of error a live coupling loop must catch immediately, not
+        log and carry on.
+    p_flow_bar, plift_bar : float
+        Supply-side pressure and pump lift for this step (Pa/1e5 conversion
+        is the caller's job — this function stays in pandapipes' native bar).
+    pump_idx : int, default 0
+        Row index into ``net.circ_pump_pressure`` — ``build_hydraulic_net``
+        creates exactly one pump, so the default is correct unless the net
+        was hand-modified.
+    friction_model : str, default "nikuradse"
+        Passed straight to ``pp.pipeflow``.
+    mdot_min_kg_s : float
+        Clamp floor, same rationale as :data:`MDOT_MIN_KG_S`.
+
+    Returns
+    -------
+    dict with keys:
+        ``"dp_building_bar"`` — {station_name: supply-minus-return pressure, bar}
+        ``"pump"`` — {"mdot_kg_per_s": ..., "dp_bar": ...}
+
+    Raises
+    ------
+    ValueError
+        If ``mdot_by_station`` does not cover exactly ``consumers`` (station
+        mapping mismatch — fail loud, do not guess which station is missing).
+    pandapipes.pipeflow.PipeflowNotConverged
+        Propagated as-is from ``pp.pipeflow`` if the hydraulic solve does not
+        converge for this step — deliberately NOT caught here, a caller in a
+        closed control loop must see this, not get a stale/NaN result.
+    """
+    given = set(mdot_by_station)
+    expected = set(consumers)
+    if given != expected:
+        missing = sorted(expected - given)
+        unknown = sorted(given - expected)
+        raise ValueError(
+            "mdot_by_station passt nicht zu consumers — "
+            f"fehlend: {missing or 'keine'}, unbekannt: {unknown or 'keine'}. "
+            "solve_step rät hier nicht (anders als run_hydraulics_timeseries), "
+            "weil ein einzelner falsch zugeordneter Schritt in einer "
+            "geschlossenen Regelschleife sofort auffallen muss."
+        )
+
+    for bname, info in consumers.items():
+        val = float(mdot_by_station[bname])
+        net.flow_control.at[info["fc"], "controlled_mdot_kg_per_s"] = max(
+            val, mdot_min_kg_s
+        )
+
+    net.circ_pump_pressure.at[pump_idx, "p_flow_bar"] = p_flow_bar
+    net.circ_pump_pressure.at[pump_idx, "plift_bar"] = plift_bar
+
+    pp.pipeflow(net, mode="hydraulics", friction_model=friction_model,
+                stop_condition="tol", iter=100, tol_p=1e-7, tol_v=1e-7)
+
+    p_junction = net.res_junction["p_bar"]
+    dp_building_bar = {
+        bname: p_junction[info["supply_junction"]] - p_junction[info["return_junction"]]
+        for bname, info in consumers.items()
+    }
+    pump = net.res_circ_pump_pressure.iloc[pump_idx]
+    return {
+        "dp_building_bar": dp_building_bar,
+        "pump": {
+            "mdot_kg_per_s": float(pump["mdot_from_kg_per_s"]),
+            "dp_bar": float(pump["p_to_bar"] - pump["p_from_bar"]),
+        },
+    }
 
 
 def run_hydraulics_timeseries(net, consumers, mdot_df, mdot_min_kg_s=MDOT_MIN_KG_S):
