@@ -1153,6 +1153,7 @@ class Visuals(object):
         colorbar_ticks = None,
         colorbar_ticklabels = None,
         timestamp_xy = None,
+        timestamp_size = 35,
     ):
         """Shows a plot of the network
 
@@ -1254,6 +1255,8 @@ class Visuals(object):
             ``(x, y)`` data coordinates for the ``timestamp`` text; default
             ``(0.0, -6.0)`` (the network's own coordinate frame, so it can land on
             top of a pipe -- override when that happens).
+        timestamp_size : float, optional
+            Font size of the ``timestamp`` text; default 35.
         generic_node_size : str, optional
             Node attribute name. If set, building-node marker AREA is scaled by
             this SCALAR attribute (normalized over building nodes only). Reduce
@@ -1506,7 +1509,7 @@ class Visuals(object):
             ax.text(ts_x,
                 ts_y,
                 timestamp,
-                fontsize=35,
+                fontsize=timestamp_size,
                 # alpha=0.3,
                 )
 
