@@ -303,12 +303,12 @@ class UESGraph(nx.Graph):
                         n0 = edge[0]
                         n1 = node_number
 
-                    edge_dict = self.edges[edge[0], edge[1]].get("attr_dict", {})
-                    if "diameter" in self.edges[edge[0], edge[1]].keys():
-                        diameter = self.edges[edge[0], edge[1]]["diameter"]
-                        self.add_edge(n0, n1, attr_dict=edge_dict, diameter=diameter)
-                    else:
-                        self.add_edge(n0, n1, attr_dict=edge_dict)
+                    # Carry over ALL edge data (length, dIns, roughness, ...),
+                    # not only attr_dict/diameter; otherwise e.g. the
+                    # HeatNetSim export sees pipes without length.
+                    edge_data = dict(self.edges[edge[0], edge[1]])
+                    edge_data.setdefault("attr_dict", {})
+                    self.add_edge(n0, n1, **edge_data)
                 edges_to_remove.append(edge)
                 
             for edge in edges_to_remove:

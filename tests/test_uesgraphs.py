@@ -34,6 +34,37 @@ class Test_uesgraphs(object):
             names.append(test_graph.node[node]["name"])
         assert "at_origin" in names
 
+    def test_add_building_replaced_node_keeps_edge_data(self):
+        """Replacing a network node by a building keeps ALL edge data
+
+        Edges are re-attached to the new building node. Before the fix only
+        `attr_dict` and `diameter` survived; top-level keys such as `length`
+        and `dIns` were dropped, which e.g. made the HeatNetSim export write
+        pipes of length 0.
+        """
+        g = ug.UESGraph()
+        a = g.add_network_node("heating", position=sg.Point(0, 0))
+        b = g.add_network_node("heating", position=sg.Point(10, 0))
+        c = g.add_network_node("heating", position=sg.Point(10, 5))
+        g.add_edge(a, b, attr_dict={"DN": 100}, diameter=0.107, length=10.0,
+                   dIns=0.1, roughness=2e-4)
+        g.add_edge(b, c, length=5.0, dIns=0.05)  # no diameter, no attr_dict
+
+        bldg = g.add_building(name="B1", position=sg.Point(10, 0), replaced_node=b)
+
+        assert b not in g.nodes
+        assert g.has_edge(a, bldg) and g.has_edge(bldg, c)
+        e1 = g.edges[a, bldg]
+        assert e1["length"] == 10.0
+        assert e1["dIns"] == 0.1
+        assert e1["roughness"] == 2e-4
+        assert e1["diameter"] == 0.107
+        assert e1["attr_dict"] == {"DN": 100}
+        e2 = g.edges[bldg, c]
+        assert e2["length"] == 5.0
+        assert e2["dIns"] == 0.05
+        assert "diameter" not in e2
+
     def test_subgraphs(self):
         """Creates subgraphs for heating and cooling networks
 
