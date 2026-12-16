@@ -39,6 +39,7 @@ Conventions enforced (read straight off ``HeatNetSim/network.py`` and
 
 Attribute resolution per edge: ``edge_data[<key>]`` first, then the matching
 ``*_default`` parameter. Existing edge values are never overwritten.
+``length`` has no default: a missing or non-positive length raises ValueError.
 """
 
 import logging
@@ -110,17 +111,33 @@ def build_node_records(graph, mapping: dict, params: dict) -> list:
     return records
 
 
-def _resolve_pipe_attrs(edge_data: dict, params: dict) -> dict:
-    """Pull pipe attributes from edge data; fall back to defaults if missing."""
+def _resolve_length(edge_data: dict, edge) -> float:
+    """Pipe length in m. No default: a missing or non-positive length is an
+    error, because HeatNetSim divides by it (ZeroDivisionError at t=0)."""
+    length = edge_data.get("length")
+    if length is None:
+        raise ValueError(
+            f"Pipe {edge} has no top-level 'length' attribute. "
+            "Set graph.edges[u, v]['length'] (in m) before exporting; "
+            "a value only inside attr_dict is not read."
+        )
+    if not length > 0:
+        raise ValueError(
+            f"Pipe {edge} has length={length!r} m; HeatNetSim needs length > 0."
+        )
+    return length
+
+
+def _resolve_pipe_attrs(edge_data: dict, params: dict, edge=None) -> dict:
+    """Pull pipe attributes from edge data; fall back to defaults if missing.
+
+    The length has no fallback (see ``_resolve_length``)."""
     return {
         "diameter_m": _first_non_none(
             edge_data.get("diameter"),
             params["diameter_default"],
         ),
-        "length_m": _first_non_none(
-            edge_data.get("length"),
-            0,
-        ),
+        "length_m": _resolve_length(edge_data, edge),
         "roughness_m": _first_non_none(
             edge_data.get("roughness"),
             params["roughness_default"],
@@ -145,7 +162,7 @@ def build_pipe_records(graph, mapping: dict, params: dict) -> list:
     # Warm strand: same direction as the uesgraph edge.
     for u, v, data in edges:
         pipeline_index += 1
-        attrs = _resolve_pipe_attrs(data, params)
+        attrs = _resolve_pipe_attrs(data, params, edge=(u, v))
         attr_dict = data.get("attr_dict") or {}
         records.append({
             "pipeline_index": pipeline_index,
@@ -159,7 +176,7 @@ def build_pipe_records(graph, mapping: dict, params: dict) -> list:
     # Cold strand: reversed direction (return flow).
     for u, v, data in edges:
         pipeline_index += 1
-        attrs = _resolve_pipe_attrs(data, params)
+        attrs = _resolve_pipe_attrs(data, params, edge=(u, v))
         attr_dict = data.get("attr_dict") or {}
         records.append({
             "pipeline_index": pipeline_index,

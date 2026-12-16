@@ -73,6 +73,33 @@ def test_export_raises_without_supply(tmp_path):
         uesgraph_to_hns_csv(g, tmp_path)
 
 
+def _graph_with_pipe(edge_data):
+    from tests.test_heatnetsim.conftest import FakeGraph
+
+    nodes = [
+        ("S", {"node_type": "building", "is_supply_heating": True, "name": "ebu"}),
+        ("D1", {"node_type": "building", "is_supply_heating": False, "name": "b1"}),
+    ]
+    return FakeGraph(nodes, [("S", "D1", edge_data)])
+
+
+def test_export_raises_on_missing_length(tmp_path):
+    """A pipe without length must not be exported silently as length 0."""
+    g = _graph_with_pipe({"diameter": 0.05, "attr_dict": {"length": 10.0}})
+
+    with pytest.raises(ValueError, match=r"\('S', 'D1'\).*length"):
+        uesgraph_to_hns_csv(g, tmp_path)
+
+
+@pytest.mark.parametrize("bad", [0, 0.0, -3.5])
+def test_export_raises_on_non_positive_length(tmp_path, bad):
+    """Length <= 0 crashes HeatNetSim (division by length) -> fail early."""
+    g = _graph_with_pipe({"diameter": 0.05, "length": bad})
+
+    with pytest.raises(ValueError, match=r"\('S', 'D1'\).*length"):
+        uesgraph_to_hns_csv(g, tmp_path)
+
+
 def test_heat_mapping_json_invariants(small_graph, tmp_path):
     paths = uesgraph_to_hns_csv(small_graph, tmp_path)
     hm = json.loads(paths["mapping"].read_text())
